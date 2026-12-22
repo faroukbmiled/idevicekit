@@ -13,71 +13,55 @@ extension HeartbeatManager {
 	/// Check connection to socket/tunnel
 	/// - Returns: Tuple for connection status and error message (if any)
 	public func checkSocketConnection(timeoutInSeconds: Double = 2.0) -> (isConnected: Bool, error: String?) {
-		let socketFD = socket(AF_INET, SOCK_STREAM, 0)
-		if socketFD == -1 {
-			return (false, "Failed to create socket")
-		}
-		
-		defer {
-			close(socketFD)
-		}
-		
-		let flags = fcntl(socketFD, F_GETFL, 0)
-		if flags == -1 {
-			return (false, "Failed to get socket flags")
-		}
-		if fcntl(socketFD, F_SETFL, flags | O_NONBLOCK) == -1 {
-			return (false, "Failed to set socket to non-blocking mode")
-		}
-		
-		var addr = sockaddr_in()
-		memset(&addr, 0, MemoryLayout.size(ofValue: addr))
-		addr.sin_family = sa_family_t(AF_INET)
-		addr.sin_port = CFSwapInt16HostToBig(port)
-		
-		guard inet_pton(AF_INET, ipAddress, &addr.sin_addr) == 1 else {
-			return (false, "Invalid IP address format")
-		}
-		
-		let connectResult = withUnsafePointer(to: &addr) {
-			$0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPtr in
-				connect(socketFD, sockaddrPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
-			}
-		}
-		
-		if connectResult != 0 {
-			if errno != EINPROGRESS {
-				return (false, "Failed to connect: \(String(cString: strerror(errno)))")
-			}
-			
-			var writeSet = fd_set()
-			__darwin_fd_set(socketFD, &writeSet)
-			
-			var timeout = timeval()
-			timeout.tv_sec = Int(timeoutInSeconds)
-			timeout.tv_usec = __darwin_suseconds_t(Int((timeoutInSeconds - Double(timeout.tv_sec)) * 1_000_000))
-			
-			let selectResult = select(socketFD + 1, nil, &writeSet, nil, &timeout)
-			
-			if selectResult == 0 {
-				return (false, "Connection timed out")
-			} else if selectResult == -1 {
-				return (false, "Select failed: \(String(cString: strerror(errno)))")
-			}
-			
-			var error: Int32 = 0
-			var len = socklen_t(MemoryLayout<Int32>.size)
-			if getsockopt(socketFD, SOL_SOCKET, SO_ERROR, &error, &len) == -1 {
-				return (false, "Failed to get socket options")
-			}
-			
-			if error != 0 {
-				return (false, "Connection failed: \(String(cString: strerror(error)))")
-			}
-		}
-		
-		return (true, nil)
+		let code = _connect(to: ipAddress, port: port, timeout: timeoutInSeconds)
+		return (code == 0, code == 0 ? nil : String(cString: strerror(code)))
 	}
+
+	/// iOS counts a VPN running over mobile data as cellular, and its install services refuse that.
+	/// Blocks for up to a few seconds.
+	public var isBlockedOnCellular: Bool {
+		localPort.map { _connect(to: ipAddress, port: $0) == ECONNREFUSED } ?? false
+	}
+
+	/// The port this device's install service listens on, nil when it isn't running.
+	var localPort: UInt16? {
+		let expected = isRsd ? Self._rsdPort ?? port_rsd : port
+		if _connect(to: Self.loopback, port: expected) == 0 { return expected }
+		return isRsd ? RSDPortDiscovery.ports().first { _connect(to: Self.loopback, port: $0) == 0 } : nil
+	}
+
+	static let loopback = "127.0.0.1"
+
+	/// - Returns: 0 once connected, otherwise the `errno`
+	private func _connect(to host: String, port: UInt16, timeout: Double = 1) -> Int32 {
+		var address = sockaddr_in()
+		address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+		address.sin_family = sa_family_t(AF_INET)
+		address.sin_port = port.bigEndian
+		guard inet_pton(AF_INET, host, &address.sin_addr) == 1 else { return EINVAL }
+
+		let fd = socket(AF_INET, SOCK_STREAM, 0)
+		guard fd >= 0 else { return errno }
+		defer { close(fd) }
+		guard fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK) != -1 else { return errno }
+
+		let result = withUnsafePointer(to: &address) {
+			$0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+				connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+			}
+		}
+		if result == 0 { return 0 }
+		guard errno == EINPROGRESS else { return errno }
+
+		var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+		guard poll(&descriptor, 1, Int32(timeout * 1000)) > 0 else { return ETIMEDOUT }
+
+		var code: Int32 = 0
+		var length = socklen_t(MemoryLayout<Int32>.size)
+		guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &code, &length) == 0 else { return errno }
+		return code
+	}
+
 	/// Retrieves and reads pairing file (if any)
 	/// - Returns: Pointer to pairing file
 	func getPairing() -> IdevicePairingFile? {

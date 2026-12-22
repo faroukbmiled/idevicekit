@@ -145,7 +145,7 @@ extension HeartbeatManager {
 	// MARK: - RSD Tunnel
 
 	private static let _rsdLock = NSLock()
-	private static var _rsdPort: UInt16?
+	static var _rsdPort: UInt16?
 
 	func connectRSD(_ connect: (AdapterHandle, RsdHandshakeHandle) -> UnsafeMutablePointer<IdeviceFfiError>?) throws {
 		Self._rsdLock.lock()
