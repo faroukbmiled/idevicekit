@@ -35,6 +35,9 @@ public class HeartbeatManager {
 	}
 	public let port: UInt16 = UInt16(LOCKDOWN_PORT)
 	public let port_rsd: UInt16 = UInt16(49152)
+
+	let directLock = NSLock()
+	var _directLockdown: DirectLockdown?
 	
 	public let restartLock = NSLock()
 	public var isRestartInProgress = false

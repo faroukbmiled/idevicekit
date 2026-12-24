@@ -35,4 +35,10 @@ struct IDeviceSwiftError: Error {
 		self._message = message
 		self._code = code
 	}
+
+	static func check(_ error: UnsafeMutablePointer<IdeviceFfiError>?) throws {
+		guard let error else { return }
+		defer { idevice_error_free(error) }
+		throw IDeviceSwiftError(error)
+	}
 }

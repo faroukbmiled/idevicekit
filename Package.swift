@@ -20,8 +20,8 @@ let package = Package(
 	targets: [
 		.binaryTarget(
 			name: "IDevice",
-			url: "https://github.com/jkcoxson/idevice/releases/download/v0.1.68/idevice-xcframework-v0.1.68.zip",
-			checksum: "c9eccdd1942de756d746a2569d93302774ab0eff1cff314ec8118f768b3d8dc7"
+			url: "https://github.com/faroukbmiled/idevicekit/releases/download/v0.1.68-jktcp-0.1.8/idevice-xcframework-v0.1.68-jktcp-0.1.8.zip",
+			checksum: "ff5b9eb33968a9d155abe5c99c7d12d296241a48b95419a2b0013ec0d1b0851a"
 		),
 		.target(
 			name: "IDeviceSwift",

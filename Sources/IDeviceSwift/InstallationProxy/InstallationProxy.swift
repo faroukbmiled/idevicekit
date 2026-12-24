@@ -31,11 +31,9 @@ public class InstallationProxy: Identifiable, ObservableObject {
 		var installproxy: InstallationProxyClientHandle?
 		
 		try await Task.detached(priority: .utility) {
-			guard FileManager.default.fileExists(atPath: HeartbeatManager.pairingFile()) else {
-				throw IDeviceSwiftError(message: "Missing Pairing")
-			}
+			let direct = await self._heartbeat.directLockdown
 			
-			if await !self._heartbeat.isRsd {
+			if direct == nil, await !self._heartbeat.isRsd {
 				guard await self._heartbeat.checkSocketConnection().isConnected else {
 					throw IDeviceSwiftError(message: "Missing Pairing")
 				}
@@ -48,7 +46,9 @@ public class InstallationProxy: Identifiable, ObservableObject {
 			
 			let heartbeat = await self._heartbeat
 			
-			if heartbeat.isRsd {
+			if let direct {
+				try direct.open("com.apple.afc") { afc_client_new($0, &afcClient) }
+			} else if heartbeat.isRsd {
 				try heartbeat.connectRSD { afc_client_connect_rsd($0, $1, &afcClient) }
 			} else {
 				guard let provider = heartbeat.provider else {
@@ -67,16 +67,13 @@ public class InstallationProxy: Identifiable, ObservableObject {
 				throw IDeviceSwiftError(afc_make_directory_result)
 			}
 			
-			print("1")
-			
 			let remoteDir = "/\(stagingDir)/\(self._uuid).ipa"
 			
 			let afc_file_open_result = afc_file_open(afcClient, remoteDir, AfcWrOnly, &fileHandle)
 			guard afc_file_open_result == nil else {
 				throw IDeviceSwiftError(afc_file_open_result)
 			}
-			
-			print("2")
+			defer { idevice_error_free(afc_remove_path(afcClient, remoteDir)) }
 			
 			try await self._updateStatus(with: .sendingPayload)
 			
@@ -84,32 +81,19 @@ public class InstallationProxy: Identifiable, ObservableObject {
 				throw IDeviceSwiftError(message: "Missing File Handle")
 			}
 			
-			let data = try Data(contentsOf: url)
-			let totalSize = data.count
-			let chunkSize = 64 * 1024 * 1024 // 67mb
-			var totalBytesWritten = 0
+			let data = try Data(contentsOf: url, options: .mappedIfSafe)
+			let chunkSize = 4 * 1024 * 1024
 			
-			guard let rawBuffer = data.withUnsafeBytes({ $0.baseAddress })?.assumingMemoryBound(to: UInt8.self) else {
-				throw IDeviceSwiftError(message: "Error writing to AFC")
-			}
-			
-			while totalBytesWritten < totalSize {
-				let bytesLeft = totalSize - totalBytesWritten
-				let bytesToWrite = min(chunkSize, bytesLeft)
-				let writePtr = rawBuffer.advanced(by: totalBytesWritten)
-				
-				let result = afc_file_write(fileHandle, writePtr, bytesToWrite)
-				if result != nil {
+			for offset in stride(from: 0, to: data.count, by: chunkSize) {
+				let end = min(offset + chunkSize, data.count)
+				let result = data[offset..<end].withUnsafeBytes {
+					afc_file_write(fileHandle, $0.bindMemory(to: UInt8.self).baseAddress, $0.count)
+				}
+				guard result == nil else {
 					throw IDeviceSwiftError(result)
 				}
-				
-				totalBytesWritten += bytesToWrite
-				
-				let progress = Double(totalBytesWritten) / Double(totalSize)
-				try await self._updateUploadProgress(with: progress)
+				try await self._updateUploadProgress(with: Double(end) / Double(data.count))
 			}
-			
-			print(2)
 			
 			let afc_file_close_result = afc_file_close(fileHandle)
 			guard afc_file_close_result == nil else {
@@ -118,8 +102,9 @@ public class InstallationProxy: Identifiable, ObservableObject {
 			
 			try await self._updateStatus(with: .installing)
 			
-			
-			if heartbeat.isRsd {
+			if let direct {
+				try direct.open("com.apple.mobile.installation_proxy") { installation_proxy_new($0, &installproxy) }
+			} else if heartbeat.isRsd {
 				try heartbeat.connectRSD { installation_proxy_connect_rsd($0, $1, &installproxy) }
 			} else {
 				guard let provider = heartbeat.provider else {
@@ -130,8 +115,6 @@ public class InstallationProxy: Identifiable, ObservableObject {
 					throw IDeviceSwiftError(installation_proxy_connect_result)
 				}
 			}
-			
-			print(4)
 			
 			let installError: UnsafeMutablePointer<IdeviceFfiError>? = remoteDir.withCString { cString in
 				let context = Unmanaged.passUnretained(self).toOpaque()

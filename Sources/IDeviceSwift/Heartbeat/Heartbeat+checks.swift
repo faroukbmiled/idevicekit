@@ -43,23 +43,7 @@ extension HeartbeatManager {
 		let fd = socket(AF_INET, SOCK_STREAM, 0)
 		guard fd >= 0 else { return errno }
 		defer { close(fd) }
-		guard fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK) != -1 else { return errno }
-
-		let result = withUnsafePointer(to: &address) {
-			$0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-				connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-			}
-		}
-		if result == 0 { return 0 }
-		guard errno == EINPROGRESS else { return errno }
-
-		var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-		guard poll(&descriptor, 1, Int32(timeout * 1000)) > 0 else { return ETIMEDOUT }
-
-		var code: Int32 = 0
-		var length = socklen_t(MemoryLayout<Int32>.size)
-		guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &code, &length) == 0 else { return errno }
-		return code
+		return DirectSocket.connect(fd, to: address, timeout: timeout)
 	}
 
 	/// Retrieves and reads pairing file (if any)
