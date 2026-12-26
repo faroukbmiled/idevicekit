@@ -25,12 +25,13 @@ public class InstallationProxy: Identifiable, ObservableObject {
 		self.viewModel = viewModel
 	}
 	
+	/// Cancelling works until the upload is done, after that iOS finishes on its own
 	public func install(at url: URL, suspend: Bool = false) async throws {
 		var afcClient: AfcClientHandle?
 		var fileHandle: AfcFileHandle?
 		var installproxy: InstallationProxyClientHandle?
 		
-		try await Task.detached(priority: .utility) {
+		let work = Task.detached(priority: .utility) {
 			let direct = await self._heartbeat.directLockdown
 			
 			if direct == nil, await !self._heartbeat.isRsd {
@@ -85,6 +86,10 @@ public class InstallationProxy: Identifiable, ObservableObject {
 			let chunkSize = 4 * 1024 * 1024
 			
 			for offset in stride(from: 0, to: data.count, by: chunkSize) {
+				if Task.isCancelled {
+					idevice_error_free(afc_file_close(fileHandle))
+					throw CancellationError()
+				}
 				let end = min(offset + chunkSize, data.count)
 				let result = data[offset..<end].withUnsafeBytes {
 					afc_file_write(fileHandle, $0.bindMemory(to: UInt8.self).baseAddress, $0.count)
@@ -100,6 +105,7 @@ public class InstallationProxy: Identifiable, ObservableObject {
 				throw IDeviceSwiftError(afc_file_close_result)
 			}
 			
+			try Task.checkCancellation()
 			try await self._updateStatus(with: .installing)
 			
 			if let direct {
@@ -140,7 +146,8 @@ public class InstallationProxy: Identifiable, ObservableObject {
 			
 			try await Task.sleep(nanoseconds: 350_000_000)
 			try await self._updateStatus(with: .completed(.success(())))
-		}.value
+		}
+		try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
 	}
 	
 	private func _updateStatus(with status: InstallerStatusViewModel.InstallerStatus) async throws {
