@@ -1,0 +1,126 @@
+diff --git a/ffi/src/os_trace_relay.rs b/ffi/src/os_trace_relay.rs
+index e7223b0..05b8ad6 100644
+--- a/ffi/src/os_trace_relay.rs
++++ b/ffi/src/os_trace_relay.rs
+@@ -6,7 +6,7 @@ use idevice::{
+ };
+ 
+ use crate::run_sync_local;
+-use crate::{IdeviceFfiError, ffi_err, provider::IdeviceProviderHandle};
++use crate::{IdeviceFfiError, IdeviceHandle, ffi_err, provider::IdeviceProviderHandle};
+ #[cfg(all(feature = "core_device_proxy", feature = "rsd"))]
+ use crate::{core_device_proxy::AdapterHandle, rsd::RsdHandshakeHandle};
+ #[cfg(all(feature = "core_device_proxy", feature = "rsd"))]
+@@ -127,6 +127,39 @@ pub unsafe extern "C" fn os_trace_relay_connect_rsd(
+     }
+ }
+ 
++/// Creates an OsTraceRelayClient from an existing Idevice connection
++///
++/// # Arguments
++/// * [`socket`] - An IdeviceSocket handle, consumed
++/// * [`client`] - On success, will be set to point to a newly allocated client handle
++///
++/// # Returns
++/// An IdeviceFfiError on error, null on success
++///
++/// # Safety
++/// `socket` must be a valid pointer to a handle allocated by this library
++/// `client` must be a valid, non-null pointer to a location where the handle will be stored
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn os_trace_relay_new(
++    socket: *mut IdeviceHandle,
++    client: *mut *mut OsTraceRelayClientHandle,
++) -> *mut IdeviceFfiError {
++    if socket.is_null() || client.is_null() {
++        return ffi_err!(IdeviceError::FfiInvalidArg);
++    }
++    let idevice = unsafe { Box::from_raw(socket) }.0;
++    let boxed = Box::new(OsTraceRelayClientHandle(OsTraceRelayClient { idevice }));
++    unsafe { *client = Box::into_raw(boxed) };
++    null_mut()
++}
++
++/// A panic would end the whole app, so nulls inside a string become spaces
++fn into_c_string(string: String) -> *mut c_char {
++    CString::new(string.replace('\0', " "))
++        .unwrap_or_default()
++        .into_raw()
++}
++
+ /// Frees the relay client
+ ///
+ /// # Arguments
+@@ -257,13 +290,13 @@ pub unsafe extern "C" fn os_trace_relay_next(
+                 pid: r.pid,
+                 timestamp: r.timestamp.and_utc().timestamp(),
+                 level: r.level as u8,
+-                image_name: CString::new(r.image_name).unwrap().into_raw(),
+-                filename: CString::new(r.filename).unwrap().into_raw(),
+-                message: CString::new(r.message).unwrap().into_raw(),
++                image_name: into_c_string(r.image_name),
++                filename: into_c_string(r.filename),
++                message: into_c_string(r.message),
+                 label: if let Some(label) = r.label {
+                     Box::into_raw(Box::new(SyslogLabel {
+-                        subsystem: CString::new(label.subsystem).unwrap().into_raw(),
+-                        category: CString::new(label.category).unwrap().into_raw(),
++                        subsystem: into_c_string(label.subsystem),
++                        category: into_c_string(label.category),
+                     }))
+                 } else {
+                     std::ptr::null()
+diff --git a/idevice/src/services/os_trace_relay.rs b/idevice/src/services/os_trace_relay.rs
+index 482a3bf..42ab0cf 100644
+--- a/idevice/src/services/os_trace_relay.rs
++++ b/idevice/src/services/os_trace_relay.rs
+@@ -213,6 +213,17 @@ impl OsTraceRelayClient {
+     }
+ }
+ 
++/// Splits off a string of `size` bytes, including the null at its end
++fn split_string(packet: &[u8], size: usize) -> Result<(String, &[u8]), IdeviceError> {
++    let (string, rest) = packet
++        .split_at_checked(size)
++        .ok_or(IdeviceError::UnexpectedResponse(
++            "string goes past the end of the log packet".into(),
++        ))?;
++    let string = string.strip_suffix(&[0]).unwrap_or(string);
++    Ok((String::from_utf8_lossy(string).into_owned(), rest))
++}
++
+ impl OsTraceRelayReceiver {
+     /// Get the next log from the relay
+     ///
+@@ -308,27 +319,15 @@ impl OsTraceRelayReceiver {
+         let packet = &packet[filename_end + 1..];
+ 
+         // Parse image name
+-        let image_name_bytes = &packet[..image_name_size];
+-        let image_name =
+-            String::from_utf8_lossy(&image_name_bytes[..image_name_bytes.len() - 1]).into_owned();
+-        let packet = &packet[image_name_size..];
++        let (image_name, packet) = split_string(packet, image_name_size)?;
+ 
+         // Parse message
+-        let message_bytes = &packet[..message_size];
+-        let message =
+-            String::from_utf8_lossy(&message_bytes[..message_bytes.len() - 1]).into_owned();
+-        let packet = &packet[message_size..];
++        let (message, packet) = split_string(packet, message_size)?;
+ 
+         // Parse label if subsystem and category exist
+         let label = if subsystem_size > 0 && category_size > 0 && !packet.is_empty() {
+-            let subsystem_bytes = &packet[..subsystem_size];
+-            let subsystem =
+-                String::from_utf8_lossy(&subsystem_bytes[..subsystem_bytes.len() - 1]).into_owned();
+-            let packet = &packet[subsystem_size..];
+-
+-            let category_bytes = &packet[..category_size];
+-            let category =
+-                String::from_utf8_lossy(&category_bytes[..category_bytes.len() - 1]).into_owned();
++            let (subsystem, packet) = split_string(packet, subsystem_size)?;
++            let (category, _) = split_string(packet, category_size)?;
+ 
+             Some(SyslogLabel {
+                 subsystem,

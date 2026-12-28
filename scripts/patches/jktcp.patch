@@ -1,0 +1,166 @@
+--- src/adapter.rs
++++ src/adapter.rs
+@@ -166,6 +166,8 @@
+     peer_ip: IpAddr,
+     states: HashMap<u16, ConnectionState>,
+     dropped: Vec<u16>,
++    /// Ports we closed while the peer may still be sending, with our sequence number after the FIN
++    closing: HashMap<u16, u32>,
+     read_buf: [u8; 65536],
+     bytes_in_buf: usize,
+     pcap: Option<PcapLog>,
+@@ -190,6 +192,7 @@
+             peer_ip,
+             states: HashMap::new(),
+             dropped: Vec::new(),
++            closing: HashMap::new(),
+             read_buf: [0u8; 65536],
+             bytes_in_buf: 0,
+             pcap: None,
+@@ -243,6 +246,7 @@
+         };
+         let state = ConnectionState::new(host_port, port);
+         self.states.insert(host_port, state);
++        self.closing.remove(&host_port);
+ 
+         // Send initial SYN.
+         self.send_syn(host_port).await?;
+@@ -313,6 +317,9 @@
+             );
+             let ip = self.ip_wrap(&tcp);
+             self.log_packet(&ip)?;
++            if state.status == ConnectionStatus::Connected {
++                self.closing.insert(host_port, state.seq.wrapping_add(1));
++            }
+             self.send_packet(ip).await?;
+             Ok(())
+         } else {
+@@ -323,6 +330,10 @@
+         }
+     }
+ 
++    pub(crate) fn is_closing(&self) -> bool {
++        !self.closing.is_empty()
++    }
++
+     pub(crate) fn connection_drop(&mut self, host_port: u16) {
+         self.dropped.push(host_port);
+     }
+@@ -834,9 +845,48 @@
+         if let Some(hp) = ack_me {
+             self.ack(hp).await?;
+         }
++        if !self.states.contains_key(&res.destination_port) {
++            self.refuse(&res).await?;
++        }
+         Ok(())
+     }
+ 
++    /// Nobody reads a closed connection anymore. Without a reset the peer keeps
++    /// waiting for its data to be acknowledged, and blocks on it.
++    async fn refuse(&mut self, packet: &TcpPacket) -> Result<(), std::io::Error> {
++        if packet.flags.rst {
++            self.closing.remove(&packet.destination_port);
++            return Ok(());
++        }
++        // A bare ACK is the answer to our FIN, the peer may still be reading
++        if packet.payload.is_empty() && !packet.flags.fin {
++            return Ok(());
++        }
++        // Data sent before our FIN arrived acknowledges less, and a reset with that number is ignored
++        let seq = self
++            .closing
++            .remove(&packet.destination_port)
++            .unwrap_or(packet.acknowledgment_number);
++        let tcp = TcpPacket::create(
++            self.host_ip,
++            self.peer_ip,
++            packet.destination_port,
++            packet.source_port,
++            seq,
++            0,
++            TcpFlags {
++                rst: true,
++                ..Default::default()
++            },
++            0,
++            &[],
++            &[],
++        );
++        let ip = self.ip_wrap(&tcp);
++        self.log_packet(&ip)?;
++        self.send_packet(ip).await
++    }
++
+     // -----------------------------------------------------------------------
+     // Low-level send helpers
+     // -----------------------------------------------------------------------
+@@ -1365,6 +1415,41 @@
+             psh2.sequence_number, peer_ack_num,
+             "second segment starts where first left off"
+         );
++    }
++
++    #[tokio::test]
++    async fn data_after_close_is_reset() {
++        let (adapter_end, test_end) = tokio::io::duplex(1 << 16);
++        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
++        let mut adapter = Adapter::new(
++            Box::new(TestTransport(adapter_end)),
++            IpAddr::V6(HOST_IP),
++            IpAddr::V6(PEER_IP),
++        );
++        let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
++
++        adapter.close(hp).await.unwrap();
++        let fin = read_pkt(&mut test_rx).await;
++        assert!(fin.flags.fin);
++        assert!(adapter.is_closing());
++
++        let ack = TcpFlags {
++            ack: true,
++            ..Default::default()
++        };
++        let next = fin.sequence_number.wrapping_add(1);
++        // The data left before our FIN arrived
++        for (acknowledged, payload) in [(next, &b""[..]), (fin.sequence_number, &b"more"[..])] {
++            let packet = peer_ipv6_pkt(hp, PEER_ISN.wrapping_add(1), acknowledged, ack, payload);
++            test_tx.write_all(&packet).await.unwrap();
++            adapter.process_tcp_packet().await.unwrap();
++        }
++
++        // Only the data gets one, not the ACK of our FIN
++        let reset = read_pkt(&mut test_rx).await;
++        assert!(reset.flags.rst);
++        assert_eq!(reset.sequence_number, next);
++        assert!(!adapter.is_closing());
+     }
+ 
+     /// With a window larger than `mss`, multiple segments go out back-to-back
+--- src/handle.rs
++++ src/handle.rs
+@@ -44,6 +44,8 @@
+ use crate::adapter::{ConnectionStatus, UdpDatagram};
+ use crate::time::timeout;
+ 
++const CLOSE_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
++
+ enum HandleMessage {
+     /// Returns the host port
+     ConnectToPort {
+@@ -256,6 +258,15 @@
+ 
+                 deliver(&mut adapter, &mut handles).await;
+             }
++
++            // Peers that are still sending have to hear that it's over before the transport goes away
++            for hp in handles.into_keys() {
++                let _ = adapter.close(hp).await;
++            }
++            let _ = timeout(CLOSE_LIMIT, async {
++                while adapter.is_closing() && adapter.process_tcp_packet().await.is_ok() {}
++            })
++            .await;
+         });
+ 
+         Self {
