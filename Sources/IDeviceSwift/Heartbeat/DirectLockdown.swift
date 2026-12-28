@@ -59,6 +59,31 @@ final class DirectLockdown {
 		}
 	}
 
+	func openTunnel() throws -> (OpaquePointer, OpaquePointer) {
+		var proxy: OpaquePointer?
+		try open("com.apple.internal.devicecompute.CoreDeviceProxy") { core_device_proxy_new($0, &proxy) }
+
+		var port: UInt16 = 0
+		if let error = core_device_proxy_get_server_rsd_port(proxy, &port) {
+			core_device_proxy_free(proxy)
+			try IDeviceSwiftError.check(error)
+		}
+
+		var adapter: OpaquePointer?
+		try IDeviceSwiftError.check(core_device_proxy_create_tcp_adapter(proxy, &adapter))
+		do {
+			var stream: OpaquePointer?
+			var handshake: OpaquePointer?
+			try IDeviceSwiftError.check(adapter_connect(adapter, port, &stream))
+			try IDeviceSwiftError.check(rsd_handshake_new(stream, &handshake))
+			guard let adapter, let handshake else { throw IDeviceSwiftError(message: "Cannot find RSD adapter") }
+			return (adapter, handshake)
+		} catch {
+			adapter_free(adapter)
+			throw error
+		}
+	}
+
 	private func _device(on socket: DirectSocket) throws -> OpaquePointer? {
 		var device: OpaquePointer?
 		try IDeviceSwiftError.check(idevice_from_fd(socket.descriptor, "IdeviceKit", &device))

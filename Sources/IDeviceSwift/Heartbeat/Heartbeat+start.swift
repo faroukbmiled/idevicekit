@@ -145,7 +145,20 @@ extension HeartbeatManager {
 	// MARK: - RSD Tunnel
 
 	private static let _rsdLock = NSLock()
-	static var _rsdPort: UInt16?
+	private static let _portLock = NSLock()
+	private static var _lastPort: UInt16?
+	static var _rsdPort: UInt16? {
+		get {
+			_portLock.lock()
+			defer { _portLock.unlock() }
+			return _lastPort
+		}
+		set {
+			_portLock.lock()
+			defer { _portLock.unlock() }
+			_lastPort = newValue
+		}
+	}
 
 	func connectRSD(_ connect: (AdapterHandle, RsdHandshakeHandle) -> UnsafeMutablePointer<IdeviceFfiError>?) throws {
 		Self._rsdLock.lock()
@@ -177,7 +190,11 @@ extension HeartbeatManager {
 			adapter_free(adapter)
 			self.adapter = nil
 		}
+		(adapter, handshake) = try openRSDTunnel()
+	}
 
+	/// The caller frees both
+	func openRSDTunnel() throws -> (AdapterHandle, RsdHandshakeHandle) {
 		guard let pairingFile = getPairingRsd() else {
 			throw IDeviceSwiftError(message: "Missing Pairing")
 		}
@@ -195,22 +212,23 @@ extension HeartbeatManager {
 		for attempt in 1...attempts {
 			var tried: Set<UInt16> = []
 
-			func open(_ port: UInt16) -> Bool {
-				guard tried.insert(port).inserted else { return false }
+			func open(_ port: UInt16) -> (AdapterHandle, RsdHandshakeHandle)? {
+				guard tried.insert(port).inserted else { return nil }
 				address.sin_port = CFSwapInt16HostToBig(port)
-				guard let error = _createRSDTunnel(address, pairingFile: pairingFile) else {
+				do {
+					let tunnel = try _createRSDTunnel(address, pairingFile: pairingFile)
 					Self._rsdPort = port
-					return true
+					return tunnel
+				} catch {
+					Logger.heartbeat.error("RSD tunnel on port \(port) failed: \(error)")
+					lastError = error as? IDeviceSwiftError
+					return nil
 				}
-				Logger.heartbeat.error("RSD tunnel on port \(port) failed: \(error.pointee.code)")
-				lastError = IDeviceSwiftError(error)
-				idevice_error_free(error)
-				return false
 			}
 
-			if open(Self._rsdPort ?? port_rsd) { return }
+			if let tunnel = open(Self._rsdPort ?? port_rsd) { return tunnel }
 			for port in RSDPortDiscovery.ports() + [port_rsd] {
-				if open(port) { return }
+				if let tunnel = open(port) { return tunnel }
 			}
 
 			if attempt < attempts {
@@ -221,12 +239,12 @@ extension HeartbeatManager {
 		throw lastError ?? IDeviceSwiftError(message: "Cannot create RSD tunnel")
 	}
 
-	private func _createRSDTunnel(_ address: sockaddr_in, pairingFile: RpPairingFileHandle) -> UnsafeMutablePointer<IdeviceFfiError>? {
+	private func _createRSDTunnel(_ address: sockaddr_in, pairingFile: RpPairingFileHandle) throws -> (AdapterHandle, RsdHandshakeHandle) {
 		var address = address
 		var newAdapter: AdapterHandle?
 		var newHandshake: RsdHandshakeHandle?
 
-		let error = withUnsafePointer(to: &address) {
+		try IDeviceSwiftError.check(withUnsafePointer(to: &address) {
 			$0.withMemoryRebound(to: idevice_sockaddr.self, capacity: 1) { ptr in
 				tunnel_create_rppairing(
 					ptr,
@@ -239,13 +257,10 @@ extension HeartbeatManager {
 					&newHandshake
 				)
 			}
-		}
+		})
 
-		if error == nil {
-			adapter = newAdapter
-			handshake = newHandshake
-		}
-		return error
+		guard let newAdapter, let newHandshake else { throw IDeviceSwiftError(message: "Cannot find RSD adapter") }
+		return (newAdapter, newHandshake)
 	}
 
 	// MARK: - Start Heartbeat
